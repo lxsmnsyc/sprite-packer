@@ -10,6 +10,8 @@ import {
   Show,
   Suspense,
 } from 'solid-js';
+import { Button } from './Button';
+import { Input } from './Input';
 
 function downloadURL(name: string, href: string) {
   const anchor = document.createElement('a');
@@ -123,25 +125,16 @@ function Preview(props: PreviewProps) {
 
   return (
     <div class="w-full m-1 flex flex-col gap-1">
-      <canvas
-        class="m-1 w-full h-full"
-        width={width()}
-        height={height()}
-        ref={setRef}
-        style={{
-          'aspect-ratio': `${width()} / ${height()}`,
-        }}
-      />
       <div class="w-full m-1 flex gap-1">
-        <button
+        <Button
           type="button"
           onClick={() => {
             props.onRefresh();
           }}
         >
           Recalculate image
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           onClick={() => {
             const current = ref();
@@ -152,8 +145,8 @@ function Preview(props: PreviewProps) {
           }}
         >
           Download image
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           onClick={() => {
             const blob = new Blob([JSON.stringify(sheetData())], {
@@ -165,8 +158,8 @@ function Preview(props: PreviewProps) {
           }}
         >
           Download JSON
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           onClick={() => {
             const current = ref();
@@ -189,16 +182,25 @@ function Preview(props: PreviewProps) {
           }}
         >
           Copy image to clipboard
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           onClick={() => {
             navigator.clipboard.writeText(JSON.stringify(sheetData()));
           }}
         >
           Copy JSON to clipboard
-        </button>
+        </Button>
       </div>
+      <canvas
+        class="m-1 w-full h-full"
+        width={width()}
+        height={height()}
+        ref={setRef}
+        style={{
+          'aspect-ratio': `${width()} / ${height()}`,
+        }}
+      />
     </div>
   );
 }
@@ -253,7 +255,7 @@ function App(): JSX.Element {
   return (
     <div class="flex flex-col w-full h-full gap-1">
       <div class="flex m-1">
-        <input
+        <Input
           type="file"
           multiple={true}
           onInput={event => {
