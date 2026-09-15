@@ -12,6 +12,7 @@ import {
 } from 'solid-js';
 import { Button } from './Button';
 import { Input } from './Input';
+import { computeTrim } from './trim';
 
 function downloadURL(name: string, href: string) {
   const anchor = document.createElement('a');
@@ -46,22 +47,69 @@ interface SheetImageData {
   name: string;
   x: number;
   y: number;
+  /** Size in the packed sheet, after trimming. */
   width: number;
   height: number;
+  /** Size of the source image, before trimming. */
+  sourceWidth: number;
+  sourceHeight: number;
+  /**
+   * Where the trimmed area sits inside the source image, as `[x, y]`. `[0, 0]`
+   * with a size equal to the source size means this image was left untrimmed.
+   */
+  trim: [x: number, y: number];
 }
 
 interface SheetData {
+  /** Whether images were trimmed to their content before packing. */
+  compact: boolean;
   width: number;
   height: number;
   images: SheetImageData[];
 }
 
+/** One image, sized for the packer and carrying whatever was cropped off it. */
+interface PackEntry {
+  image: HTMLImageElement;
+  /** Box handed to the packer. `potpack` fills in its `x` and `y`. */
+  box: Box;
+  trim: [x: number, y: number];
+  sourceWidth: number;
+  sourceHeight: number;
+}
+
+/**
+ * Sizes every image for packing, optionally shrinking it to the tightest
+ * rectangle that holds all of its visible pixels.
+ */
+function createPackEntries(
+  data: readonly [Box, HTMLImageElement][],
+  compact: boolean,
+): PackEntry[] {
+  return data.map(([box, image]) => {
+    // A loose image is a single frame, so its trim is its content bounding box.
+    const trim = compact
+      ? computeTrim(image, box.w, box.h, 1, 1)
+      : { x: 0, y: 0, width: box.w, height: box.h };
+
+    return {
+      image,
+      box: { w: trim.width, h: trim.height },
+      trim: [trim.x, trim.y],
+      sourceWidth: box.w,
+      sourceHeight: box.h,
+    };
+  });
+}
+
 function Preview(props: PreviewProps) {
   const [ref, setRef] = createSignal<HTMLCanvasElement>();
 
-  const map = createMemo(() => new Map(props.data));
+  const [compact, setCompact] = createSignal(false);
 
-  const boxes = createMemo(() => [...map().keys()]);
+  const entries = createMemo(() => createPackEntries(props.data, compact()));
+
+  const boxes = createMemo(() => entries().map(entry => entry.box));
 
   const packedLayout = createMemo(() => {
     return potpack(boxes());
@@ -79,15 +127,25 @@ function Preview(props: PreviewProps) {
       return;
     }
 
-    const imageMap = map();
-    const rects = boxes();
+    const layout = packedLayout();
 
-    for (const rect of rects) {
-      const target = imageMap.get(rect);
+    // Resizing also clears the canvas, and keeps the size in step with the draw
+    // so a relayout can never leave stale pixels behind.
+    current.width = layout.w;
+    current.height = layout.h;
 
-      if (target) {
-        context.drawImage(target, rect.x || 0, rect.y || 0, rect.w, rect.h);
-      }
+    for (const entry of entries()) {
+      context.drawImage(
+        entry.image,
+        entry.trim[0],
+        entry.trim[1],
+        entry.box.w,
+        entry.box.h,
+        entry.box.x || 0,
+        entry.box.y || 0,
+        entry.box.w,
+        entry.box.h,
+      );
     }
   });
 
@@ -96,31 +154,26 @@ function Preview(props: PreviewProps) {
 
   const sheetData = createMemo(() => {
     const layout = packedLayout();
-    const rects = boxes();
 
-    const result: SheetData = {
+    return {
+      compact: compact(),
       width: layout.w,
       height: layout.h,
-      images: [],
-    };
-
-    const imageMap = map();
-
-    for (const rect of rects) {
-      const target = imageMap.get(rect);
-
-      if (target) {
-        result.images.push({
-          name: target.alt,
-          x: rect.x || 0,
-          y: rect.y || 0,
-          width: rect.w,
-          height: rect.h,
-        });
-      }
-    }
-
-    return result;
+      // Sorted by name so the output is stable, regardless of the order the
+      // files were picked in or the order the packer happened to place them.
+      images: entries()
+        .map(entry => ({
+          name: entry.image.alt,
+          x: entry.box.x || 0,
+          y: entry.box.y || 0,
+          width: entry.box.w,
+          height: entry.box.h,
+          sourceWidth: entry.sourceWidth,
+          sourceHeight: entry.sourceHeight,
+          trim: entry.trim,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    } satisfies SheetData;
   });
 
   return (
@@ -133,6 +186,14 @@ function Preview(props: PreviewProps) {
           }}
         >
           Recalculate image
+        </Button>
+        <Button
+          type="button"
+          onClick={() => {
+            setCompact(value => !value);
+          }}
+        >
+          {compact() ? 'Compact sprites: on' : 'Compact sprites: off'}
         </Button>
         <Button
           type="button"
@@ -172,7 +233,12 @@ function Preview(props: PreviewProps) {
                       'image/png': blob,
                     });
 
-                    navigator.clipboard.write([item]);
+                    navigator.clipboard.write([item]).then(
+                      () => alert('Clipboard successful'),
+                      reason => {
+                        alert(reason);
+                      },
+                    );
                   }
                 },
                 'image/png',
@@ -194,11 +260,10 @@ function Preview(props: PreviewProps) {
       </div>
       <canvas
         class="m-1 w-full h-full"
-        width={width()}
-        height={height()}
         ref={setRef}
         style={{
           'aspect-ratio': `${width()} / ${height()}`,
+          'image-rendering': 'pixelated',
         }}
       />
     </div>

@@ -13,6 +13,7 @@ import { xml2json } from 'xml-js';
 import { Button } from './Button';
 import { type Box, GrowingPacker } from './GrowingPacker';
 import { Input } from './Input';
+import { computeTrim, getImageData } from './trim';
 
 function downloadURL(name: string, href: string) {
   const anchor = document.createElement('a');
@@ -184,6 +185,217 @@ function transformAnimData(source: string, filter: RegExp) {
   return sanitized;
 }
 
+/**
+ * Row order used by PMD sprite sheets. Each row of an animation image is one
+ * orientation, starting at `Down` and rotating counter-clockwise.
+ */
+const SPRITE_DIRECTIONS = [
+  'Down',
+  'DownRight',
+  'Right',
+  'UpRight',
+  'Up',
+  'UpLeft',
+  'Left',
+  'DownLeft',
+] as const;
+
+type SpriteDirection = (typeof SPRITE_DIRECTIONS)[number];
+
+/** A position, as `[x, y]`. */
+type Point = [x: number, y: number];
+
+type PixelMatch = (r: number, g: number, b: number, a: number) => boolean;
+
+const CHANNEL_THRESHOLD = 128;
+
+// Shadow images only mark a blob of pixels, the color is irrelevant.
+const MATCH_SHADOW: PixelMatch = (_r, _g, _b, a) => a > 0;
+
+// Offset images encode each anchor with a pure channel color.
+const MATCH_CENTER: PixelMatch = (r, g, b, a) =>
+  a > 0 &&
+  r > CHANNEL_THRESHOLD &&
+  g > CHANNEL_THRESHOLD &&
+  b > CHANNEL_THRESHOLD;
+const MATCH_HEAD: PixelMatch = (r, g, b, a) =>
+  a > 0 &&
+  r > CHANNEL_THRESHOLD &&
+  g <= CHANNEL_THRESHOLD &&
+  b <= CHANNEL_THRESHOLD;
+const MATCH_LEFT: PixelMatch = (r, g, b, a) =>
+  a > 0 &&
+  g > CHANNEL_THRESHOLD &&
+  r <= CHANNEL_THRESHOLD &&
+  b <= CHANNEL_THRESHOLD;
+const MATCH_RIGHT: PixelMatch = (r, g, b, a) =>
+  a > 0 &&
+  b > CHANNEL_THRESHOLD &&
+  r <= CHANNEL_THRESHOLD &&
+  g <= CHANNEL_THRESHOLD;
+
+/**
+ * Averages the position of every matching pixel inside a single frame cell.
+ * Returns the position relative to the top-left corner of the cell, or `null`
+ * when the frame carries no marker.
+ */
+function findMarker(
+  data: ImageData | null,
+  cellX: number,
+  cellY: number,
+  cellWidth: number,
+  cellHeight: number,
+  match: PixelMatch,
+): Point | null {
+  if (!data) {
+    return null;
+  }
+
+  let totalX = 0;
+  let totalY = 0;
+  let count = 0;
+
+  const maxY = Math.min(cellY + cellHeight, data.height);
+  const maxX = Math.min(cellX + cellWidth, data.width);
+
+  for (let y = cellY; y < maxY; y += 1) {
+    for (let x = cellX; x < maxX; x += 1) {
+      const index = (y * data.width + x) * 4;
+
+      if (
+        match(
+          data.data[index],
+          data.data[index + 1],
+          data.data[index + 2],
+          data.data[index + 3],
+        )
+      ) {
+        totalX += x - cellX;
+        totalY += y - cellY;
+        count += 1;
+      }
+    }
+  }
+
+  if (!count) {
+    return null;
+  }
+
+  return [Math.round(totalX / count), Math.round(totalY / count)];
+}
+
+interface SpriteFrameData {
+  /** Shadow center, relative to the frame's top-left corner. */
+  shadow: Point | null;
+  /** Body center, relative to the frame's top-left corner. */
+  center: Point | null;
+  head: Point | null;
+  left: Point | null;
+  right: Point | null;
+}
+
+interface SpriteTargetData {
+  /** Frame size in the packed sheet, after trimming. */
+  frameWidth: number;
+  frameHeight: number;
+  /** Frame size before trimming, as authored in `AnimData.xml`. */
+  sourceFrameWidth: number;
+  sourceFrameHeight: number;
+  /**
+   * Where the trimmed frame sits inside the source cell. `[0, 0]` with a frame
+   * size equal to the source size means this image was left untrimmed.
+   */
+  trim: Point;
+  /** Frames per orientation. */
+  columns: number;
+  /** Orientations, in `directions` order. */
+  rows: number;
+  directions: SpriteDirection[];
+  /**
+   * Row-major, `rows * columns` entries. The frame for a given orientation and
+   * frame index sits at `direction * columns + frame`.
+   */
+  frames: SpriteFrameData[];
+}
+
+/**
+ * Builds the per-frame sprite metadata, keyed by animation image name:
+ * - the orientation/frame grid of every animation image,
+ * - the shadow center of each frame, read from the `-Shadow.png` images,
+ * - the body/head/hand anchors of each frame, read from `-Offsets.png`.
+ *
+ * Marker positions are relative to the top-left corner of their frame as it
+ * sits in the packed sheet, so they already account for any trimming and stay
+ * valid regardless of where the packer placed the image. Everything else is
+ * derivable: an entry is reached through `anims[].target`, and the frame's
+ * position in the packed sheet is `sheet.images[target]` offset by the frame's
+ * column and row, scaled by the entry's own frame size.
+ */
+function generateSpriteData(
+  entries: readonly PackEntry[],
+): Record<string, SpriteTargetData> {
+  const result: Record<string, SpriteTargetData> = {};
+
+  for (const entry of entries) {
+    const shadowData = entry.image.shadow
+      ? getImageData(entry.image.shadow)
+      : null;
+    const offsetData = entry.image.offsets
+      ? getImageData(entry.image.offsets)
+      : null;
+
+    const frames: SpriteFrameData[] = [];
+
+    for (let row = 0; row < entry.rows; row += 1) {
+      for (let column = 0; column < entry.columns; column += 1) {
+        // Markers are read from the untrimmed cell, then rebased onto the
+        // trimmed frame. A marker outside the trimmed area, such as a shadow
+        // dropped below the feet, simply lands on a negative coordinate.
+        const cellX = column * entry.sourceFrameWidth;
+        const cellY = row * entry.sourceFrameHeight;
+
+        const find = (
+          match: PixelMatch,
+          data: ImageData | null,
+        ): Point | null => {
+          const point = findMarker(
+            data,
+            cellX,
+            cellY,
+            entry.sourceFrameWidth,
+            entry.sourceFrameHeight,
+            match,
+          );
+
+          return point && [point[0] - entry.trim[0], point[1] - entry.trim[1]];
+        };
+
+        frames.push({
+          shadow: find(MATCH_SHADOW, shadowData),
+          center: find(MATCH_CENTER, offsetData),
+          head: find(MATCH_HEAD, offsetData),
+          left: find(MATCH_LEFT, offsetData),
+          right: find(MATCH_RIGHT, offsetData),
+        });
+      }
+    }
+
+    result[entry.image.name] = {
+      frameWidth: entry.frameWidth,
+      frameHeight: entry.frameHeight,
+      sourceFrameWidth: entry.sourceFrameWidth,
+      sourceFrameHeight: entry.sourceFrameHeight,
+      trim: entry.trim,
+      columns: entry.columns,
+      rows: entry.rows,
+      directions: SPRITE_DIRECTIONS.slice(0, entry.rows),
+      frames,
+    };
+  }
+
+  return result;
+}
+
 interface PreviewProps {
   info: SpriteInfo;
   onRefresh: () => void;
@@ -205,13 +417,99 @@ interface SheetData {
   images: SheetImageData[];
 }
 
+/** One animation image, resolved against its animation data and ready to pack. */
+interface PackEntry {
+  image: SpriteImage;
+  /** Box handed to the packer. Identifies the entry in the packed layout. */
+  box: Box;
+  /** Frame size of the source image, straight from `AnimData.xml`. */
+  sourceFrameWidth: number;
+  sourceFrameHeight: number;
+  /** Frame size once trimmed. Equal to the source size when not compacting. */
+  frameWidth: number;
+  frameHeight: number;
+  /** Top-left of the trimmed frame inside the source cell. */
+  trim: Point;
+  columns: number;
+  rows: number;
+}
+
+/**
+ * Pairs every loaded image with its animation's frame grid, and optionally
+ * shrinks each frame to the tightest rectangle that fits all of its content.
+ */
+function createPackEntries(
+  data: readonly [Box, SpriteImage][],
+  anims: SanitizedAnimData,
+  compact: boolean,
+): PackEntry[] {
+  const frameSizes = new Map<string, { width: number; height: number }>();
+
+  for (const anim of anims.anims) {
+    if (!frameSizes.has(anim.target)) {
+      frameSizes.set(anim.target, {
+        width: anim.frameWidth,
+        height: anim.frameHeight,
+      });
+    }
+  }
+
+  const entries: PackEntry[] = [];
+
+  for (const [box, image] of data) {
+    // Without animation data the image can only be treated as a single frame.
+    const size = frameSizes.get(image.name) || { width: box.w, height: box.h };
+
+    const columns = Math.max(Math.floor(box.w / size.width), 1);
+    const rows = Math.max(Math.floor(box.h / size.height), 1);
+
+    const trim =
+      compact && image.animation
+        ? computeTrim(image.animation, size.width, size.height, columns, rows)
+        : { x: 0, y: 0, width: size.width, height: size.height };
+
+    const trimmed = trim.width !== size.width || trim.height !== size.height;
+
+    entries.push({
+      image,
+      // Only the trimmed grid may resize the box. Left alone, the image keeps
+      // its own dimensions, so a frame size that does not tile it exactly can
+      // never crop it.
+      box: trimmed
+        ? { w: columns * trim.width, h: rows * trim.height }
+        : { w: box.w, h: box.h },
+      sourceFrameWidth: size.width,
+      sourceFrameHeight: size.height,
+      frameWidth: trim.width,
+      frameHeight: trim.height,
+      trim: [trim.x, trim.y],
+      columns,
+      rows,
+    });
+  }
+
+  return entries;
+}
+
 function Preview(props: PreviewProps) {
   const [ref, setRef] = createSignal<HTMLCanvasElement>();
 
-  const map = createMemo(() => new Map(props.data));
+  const [compact, setCompact] = createSignal(false);
+
+  const anims = createMemo(() =>
+    transformAnimData(props.info.animData, props.filter),
+  );
+
+  const entries = createMemo(() =>
+    createPackEntries(props.data, anims(), compact()),
+  );
+
+  const map = createMemo(
+    () => new Map(entries().map(entry => [entry.box, entry])),
+  );
 
   const boxes = createMemo(() => {
-    const result = [...map().keys()];
+    const result = entries().map(entry => entry.box);
     result.sort((a, b) => b.h - a.h);
     return result;
   });
@@ -241,35 +539,40 @@ function Preview(props: PreviewProps) {
     const imageMap = map();
     const layout = packedLayout();
 
+    // Resizing also clears the canvas, and keeps the size in step with the
+    // draw so a relayout can never leave stale pixels behind.
+    current.width = layout.w;
+    current.height = layout.h;
+
     for (const rect of layout.blocks) {
       const target = imageMap.get(rect.parent);
+      const animation = target?.image.animation;
 
-      if (target) {
-        if (target.offsets) {
+      if (!(target && animation)) {
+        continue;
+      }
+
+      const x = rect.fit?.x || 0;
+      const y = rect.fit?.y || 0;
+
+      if (target.trim[0] === 0 && target.trim[1] === 0) {
+        context.drawImage(animation, x, y, rect.parent.w, rect.parent.h);
+        continue;
+      }
+
+      // Compacted: copy every frame out of its source cell one by one.
+      for (let row = 0; row < target.rows; row += 1) {
+        for (let column = 0; column < target.columns; column += 1) {
           context.drawImage(
-            target.offsets,
-            rect.fit?.x || 0,
-            rect.fit?.y || 0,
-            rect.parent.w,
-            rect.parent.h,
-          );
-        }
-        if (target.shadow) {
-          context.drawImage(
-            target.shadow,
-            rect.fit?.x || 0,
-            rect.fit?.y || 0,
-            rect.parent.w,
-            rect.parent.h,
-          );
-        }
-        if (target.animation) {
-          context.drawImage(
-            target.animation,
-            rect.fit?.x || 0,
-            rect.fit?.y || 0,
-            rect.parent.w,
-            rect.parent.h,
+            animation,
+            column * target.sourceFrameWidth + target.trim[0],
+            row * target.sourceFrameHeight + target.trim[1],
+            target.frameWidth,
+            target.frameHeight,
+            x + column * target.frameWidth,
+            y + row * target.frameHeight,
+            target.frameWidth,
+            target.frameHeight,
           );
         }
       }
@@ -295,7 +598,7 @@ function Preview(props: PreviewProps) {
 
       if (target) {
         result.images.push({
-          name: target.name,
+          name: target.image.name,
           x: rect.fit?.x || 0,
           y: rect.fit?.y || 0,
           width: rect.parent.w,
@@ -310,8 +613,12 @@ function Preview(props: PreviewProps) {
   function getJSON() {
     return JSON.stringify(
       {
+        // `anims` mirrors AnimData.xml, so its frame sizes stay untrimmed. Read
+        // sheet geometry from `sprites` instead, which follows compaction.
+        compact: compact(),
         sheet: sheetData(),
-        anims: transformAnimData(props.info.animData, props.filter),
+        anims: anims(),
+        sprites: generateSpriteData(entries()),
       },
       undefined,
       2,
@@ -328,6 +635,14 @@ function Preview(props: PreviewProps) {
           }}
         >
           Recalculate image
+        </Button>
+        <Button
+          type="button"
+          onClick={() => {
+            setCompact(value => !value);
+          }}
+        >
+          {compact() ? 'Compact frames: on' : 'Compact frames: off'}
         </Button>
         <Button
           type="button"
@@ -367,7 +682,12 @@ function Preview(props: PreviewProps) {
                       'image/png': blob,
                     });
 
-                    navigator.clipboard.write([item]);
+                    navigator.clipboard.write([item]).then(
+                      () => alert('Clipboard successful'),
+                      reason => {
+                        alert(reason);
+                      },
+                    );
                   }
                 },
                 'image/png',
@@ -397,11 +717,10 @@ function Preview(props: PreviewProps) {
       </div>
       <canvas
         class="m-1 w-full h-full"
-        width={width()}
-        height={height()}
         ref={setRef}
         style={{
           'aspect-ratio': `${width()} / ${height()}`,
+          'image-rendering': 'pixelated',
         }}
       />
     </div>
@@ -535,6 +854,7 @@ const DEFAULT_FILTER = [
   'Ricochet',
   'MultiScratch',
   'Bite',
+  'Slice',
 ].join(' ');
 
 function PMDApp(): JSX.Element {
